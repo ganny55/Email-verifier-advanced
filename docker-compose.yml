@@ -1,0 +1,70 @@
+version: "3.9"
+
+services:
+  web:
+    build: .
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+    ports:
+      - "8000:8000"
+    env_file: .env
+    environment:
+      - DATABASE_URL=postgresql+psycopg2://verifier:verifier@postgres:5432/email_verifier
+      - REDIS_URL=redis://redis:6379/0
+      - JOB_BACKEND=${JOB_BACKEND:-thread}
+    volumes:
+      - ./uploads:/app/uploads
+      - ./results:/app/results
+      - ./config:/app/config
+      - ./data:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+  # Optional Celery worker — only needed when JOB_BACKEND=celery.
+  # With the default JOB_BACKEND=thread, the `web` service processes jobs
+  # in-process and this container can be scaled to 0.
+  worker:
+    build: .
+    command: celery -A app.workers.celery_app worker --loglevel=info --concurrency=4
+    env_file: .env
+    environment:
+      - DATABASE_URL=postgresql+psycopg2://verifier:verifier@postgres:5432/email_verifier
+      - REDIS_URL=redis://redis:6379/0
+      - JOB_BACKEND=celery
+    volumes:
+      - ./uploads:/app/uploads
+      - ./results:/app/results
+      - ./config:/app/config
+      - ./data:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    profiles: ["celery"]
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      - POSTGRES_USER=verifier
+      - POSTGRES_PASSWORD=verifier
+      - POSTGRES_DB=email_verifier
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U verifier"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  pgdata:

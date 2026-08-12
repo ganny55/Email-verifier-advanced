@@ -1,0 +1,174 @@
+# =============================================================================
+# rules.yaml — central, hot-editable configuration for the classification
+# engine. Nothing in app/services should hard-code a threshold, weight, or
+# list path. Edit this file (or override via .env) to retune behavior
+# without touching business logic.
+#
+# v2 — deliverability-first classification. Person-likelihood is now a
+# SUPPLEMENTARY signal only (see classification.* below) — it contributes
+# a small amount to confidence_score but never gates VALID/INVALID/RISKY.
+# =============================================================================
+
+paths:
+  disposable_domains: "data/disposable_domains/disposable_domains.txt"
+  role_prefixes: "data/role_prefixes/role_prefixes.txt"
+  generic_prefixes: "data/generic_patterns/generic_prefixes.txt"
+  test_prefixes: "data/generic_patterns/test_prefixes.txt"
+  placeholder_patterns: "data/generic_patterns/placeholder_patterns.txt"
+  first_name_hints: "data/provider_profiles/common_first_names_sample.txt"
+  surname_hints: "data/provider_profiles/common_surname_hints.txt"
+
+network:
+  dns_timeout_seconds: 4.0
+  dns_cache_ttl_seconds: 21600      # 6h
+
+  # --- SMTP ---
+  smtp_enabled: true                 # ON by default now. Every consumer of this
+                                      # flag MUST still treat SMTP_UNAVAILABLE (e.g.
+                                      # outbound :25 blocked on this host/network)
+                                      # as inconclusive, never as a rejection —
+                                      # see classifier.py. If your hosting provider
+                                      # blocks outbound :25 (common on many clouds),
+                                      # every probe will time out/refuse and the
+                                      # system will correctly fall back to UNKNOWN
+                                      # rather than reporting false negatives.
+  smtp_timeout_seconds: 8.0
+  smtp_connect_timeout_seconds: 6.0
+  smtp_max_retries: 2
+  smtp_backoff_base_seconds: 1.5
+  smtp_backoff_max_seconds: 20.0
+  smtp_helo_domain: "verify.example.com"
+  smtp_mail_from: "verify-probe@verify.example.com"
+  smtp_mx_hosts_to_try: 2            # try up to N MX hosts (in priority order) per domain
+
+  # --- concurrency / politeness ---
+  max_concurrency: 20                # global concurrent verification workers
+  per_domain_concurrency: 3          # max simultaneous SMTP connections to one domain
+  per_domain_rate_limit_per_minute: 30
+
+  # Response text fragments that indicate a PROVIDER/NETWORK-LEVEL restriction
+  # (rate limiting, IP reputation, policy block) rather than a definitive
+  # statement that the mailbox doesn't exist. Matched case-insensitively
+  # against the SMTP response text. Hitting one of these on a 5xx or 4xx
+  # response reclassifies it as SMTP_BLOCKED instead of SMTP_REJECTED —
+  # this is what stops provider restrictions from producing false INVALID
+  # results (requirement: never let network/provider blocking = INVALID).
+  blocked_response_keywords:
+    - "blocked"
+    - "blacklist"
+    - "block list"
+    - "reputation"
+    - "spamhaus"
+    - "barracuda"
+    - "too many connections"
+    - "rate limit"
+    - "throttl"
+    - "policy reject"
+    - "unable to relay for security reasons"
+    - "access denied"
+    - "not authorized"
+    - "5.7.1"          # common policy-refusal enhanced status code
+    - "5.7.606"        # Microsoft IP-reputation block
+    - "421 4.7.0"      # Yahoo/Microsoft temporary "deferred" pattern (also caught by code)
+
+  # Response text fragments indicating greylisting specifically (still a
+  # 4xx temporary failure, but worth its own explanation in the report).
+  greylist_response_keywords:
+    - "greylist"
+    - "greylisting"
+    - "try again later"
+    - "come back later"
+
+catch_all:
+  probes_per_domain: 2               # number of random-local-part probes used to detect catch-all
+  cache_ttl_seconds: 21600           # 6h — catch-all behavior can change, don't cache forever
+
+scoring:
+  person_likelihood:
+    thresholds:
+      low: 39      # 0-39   -> LOW
+      medium: 69   # 40-69  -> MEDIUM
+      high: 84     # 70-84  -> HIGH
+                   # 85-100 -> VERY_HIGH
+    weights:
+      has_separator_firstname_lastname: 30   # e.g. john.smith, john_smith, john-smith
+      matches_known_first_name: 20
+      matches_known_surname: 15
+      concatenated_name_like: 12             # johnsmith (no separator but name-like)
+      reasonable_token_length: 8             # tokens are 2-15 chars, alphabetic
+      has_trailing_number_1_to_2_digits: 3   # john.smith07 is still fairly person-like
+      penalty_role_term_present: -60
+      penalty_generic_term_present: -60
+      penalty_test_term_present: -60
+      penalty_placeholder_term_present: -60
+      penalty_random_string_heuristic: -35   # high entropy / no vowels / keyboard-mash pattern
+      penalty_excessive_digits: -20          # >=5 consecutive digits
+      penalty_single_char_local_part: -25
+
+  deliverability:
+    weights:
+      valid_syntax: 15
+      mx_found: 20
+      smtp_accepted: 35
+      not_disposable: 5
+      not_catch_all: 15
+      dns_resolved: 10
+      penalty_no_mx: -100
+      penalty_smtp_rejected: -100
+      penalty_invalid_syntax: -100
+      penalty_smtp_blocked: -10           # small penalty only — not disqualifying, see classifier
+      penalty_smtp_temp_failure: -15
+
+  confidence:
+    # Confidence blends deliverability (primary), person-likelihood (light,
+    # supplementary signal only), and inverted risk. Person's weight is
+    # intentionally small — it must never be able to sink a deliverable
+    # address's confidence below the VALID bar by itself.
+    deliverability_weight: 0.70
+    person_weight: 0.10
+    risk_weight: 0.20
+    thresholds:
+      low: 49
+      medium: 74
+      high: 89
+      # 90-100 -> VERY_HIGH
+
+# ---------------------------------------------------------------------------
+# Deliverability-first, 4-tier classification.
+#   VALID   = syntax + MX + sufficiently conclusive SMTP accept + no
+#             disqualifying signal (disposable/role/generic/catch-all/blocked)
+#   INVALID = bad syntax OR no MX/domain invalid OR a definitive SMTP
+#             rejection (mailbox confirmed not to exist)
+#   RISKY   = catch-all domain, disposable, role-based, generic/test/
+#             placeholder, SMTP blocked (provider/network restriction), or
+#             SMTP temporary failure/greylisting — deliverable-ish but with
+#             a real risk factor a sender should know about
+#   UNKNOWN = verification genuinely inconclusive (SMTP unavailable/
+#             uncertain/timeout) with no other disqualifying signal
+#
+# verification_tier is the authoritative 4-tier value. final_category maps
+# it onto the 3 exported files: VALID -> PERSONAL_VALID_EMAILS.xlsx,
+# INVALID -> INVALID_OR_UNUSABLE_EMAILS.xlsx, RISKY & UNKNOWN both ->
+# UNCERTAIN_EMAILS.xlsx (with verification_tier + risk_flags columns so a
+# buyer can tell RISKY apart from UNKNOWN inside that one file).
+# ---------------------------------------------------------------------------
+classification:
+  valid_requires:
+    min_confidence_score: 60        # deliverability-driven; NOT gated by person score
+    require_syntax_valid: true
+    require_mx_found: true
+    require_smtp_conclusive_accept: true   # SMTP_ACCEPTED and not catch-all
+    disallow_disposable: true
+    disallow_role: true
+    disallow_generic: true
+    disallow_catch_all: true
+    disallow_smtp_blocked: true
+
+retention:
+  uploaded_file_retention_hours: 24
+  result_retention_hours: 168   # 7 days
+
+limits:
+  max_upload_mb: 50
+  max_batch_size: 200000
+  max_retries_per_record: 3
